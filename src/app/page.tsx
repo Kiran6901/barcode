@@ -1,7 +1,7 @@
 
 'use client';
 
-import { useState, useEffect, Suspense } from 'react';
+import { useState, useEffect, Suspense, useRef, useCallback } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { Barcode, Download, ScanLine, Trash2, Share2, Plus, Pencil } from 'lucide-react';
 import { useProducts } from '@/hooks/use-products';
@@ -27,6 +27,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import {
   Dialog,
   DialogContent,
@@ -52,6 +53,11 @@ function HomeComponent() {
   const [barcode, setBarcode] = useState('');
   const [scannedBarcode, setScannedBarcode] = useState('');
 
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const isBarcodeFound = useRef(false);
+  const [hasCameraPermission, setHasCameraPermission] = useState<boolean | null>(null);
+
+
   useEffect(() => {
     setIsClient(true);
     if (searchParams.get('scan') === 'true') {
@@ -75,6 +81,86 @@ function HomeComponent() {
     }
     setBarcode('');
   };
+
+  const handleDetectedBarcode = useCallback((detectedBarcode: string) => {
+    if (isBarcodeFound.current) return;
+    isBarcodeFound.current = true;
+    
+    setScanOpen(false); 
+    
+    toast({ title: 'Barcode Detected!', description: detectedBarcode });
+    setScannedBarcode(detectedBarcode);
+    const existingProduct = getProduct(detectedBarcode);
+
+    if (existingProduct) {
+      setDuplicateOpen(true);
+    } else {
+      router.push(`/products/${detectedBarcode}`);
+    }
+  }, [getProduct, router, toast]);
+
+  useEffect(() => {
+    if (!isScanOpen) return;
+
+    isBarcodeFound.current = false;
+    let stream: MediaStream | null = null;
+    let detectionInterval: NodeJS.Timeout | null = null;
+
+    const startScan = async () => {
+      try {
+        if (!('mediaDevices' in navigator && 'getUserMedia' in navigator.mediaDevices)) {
+          throw new Error('Camera not supported on this browser');
+        }
+
+        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+        setHasCameraPermission(true);
+
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+        }
+
+        if ('BarcodeDetector' in window) {
+          const barcodeDetector = new (window as any).BarcodeDetector();
+          
+          detectionInterval = setInterval(async () => {
+            if (videoRef.current?.readyState === videoRef.current?.HAVE_ENOUGH_DATA) {
+              try {
+                const barcodes = await barcodeDetector.detect(videoRef.current);
+                if (barcodes.length > 0) {
+                  handleDetectedBarcode(barcodes[0].rawValue);
+                }
+              } catch (e) {
+                // Detection can fail. Ignore.
+              }
+            }
+          }, 300);
+        } else {
+          toast({
+            title: 'Auto-scan not supported',
+            description: "Your browser doesn't support automatic scanning. Please enter the barcode manually.",
+            duration: 5000,
+          });
+        }
+      } catch (error) {
+        console.error('Error accessing camera:', error);
+        setHasCameraPermission(false);
+      }
+    };
+
+    const stopScan = () => {
+      if (detectionInterval) clearInterval(detectionInterval);
+      if (stream) {
+        stream.getTracks().forEach(track => track.stop());
+      }
+      if (videoRef.current) videoRef.current.srcObject = null;
+      setHasCameraPermission(null);
+    };
+
+    startScan();
+
+    return () => stopScan();
+  }, [isScanOpen, handleDetectedBarcode, toast]);
+
 
   const handleExport = () => {
     if (products.length === 0) {
@@ -194,10 +280,31 @@ function HomeComponent() {
             <DialogTitle>Scan Barcode</DialogTitle>
           </DialogHeader>
           <div className="grid gap-4 py-4">
-            <p className="text-sm text-muted-foreground">
-              This is a simulation. In a real app, this would open the camera.
-              Please enter a barcode number below.
+            {hasCameraPermission === false && (
+                <Alert variant="destructive">
+                  <AlertTitle>Camera Access Required</AlertTitle>
+                  <AlertDescription>
+                    Please allow camera access to use this feature. You can still enter the barcode manually.
+                  </AlertDescription>
+                </Alert>
+            )}
+            <div className="relative w-full aspect-video bg-muted rounded-md overflow-hidden flex justify-center items-center">
+              <video ref={videoRef} className="w-full h-full object-cover" autoPlay muted playsInline />
+              {hasCameraPermission ? (
+                  <div className="absolute top-1/2 left-1/2 w-4/5 h-2/5 -translate-x-1/2 -translate-y-1/2 rounded-lg border-4 border-white/50" />
+              ) : <p className="text-sm text-muted-foreground">{hasCameraPermission === null ? 'Requesting camera...' : 'Camera not available.'}</p>}
+            </div>
+            
+            <p className="text-sm text-muted-foreground text-center -mt-2">
+                Point your camera at a barcode or enter it manually below.
             </p>
+
+            <div className="flex items-center gap-2">
+                <div className="flex-grow border-t"></div>
+                <span className="flex-shrink text-xs text-muted-foreground">OR</span>
+                <div className="flex-grow border-t"></div>
+            </div>
+
             <div className="grid gap-2">
               <Label htmlFor="barcode-input">Barcode Number</Label>
               <Input
@@ -205,13 +312,12 @@ function HomeComponent() {
                 value={barcode}
                 onChange={(e) => setBarcode(e.target.value)}
                 placeholder="e.g., 8901234567890"
-                autoFocus
                 onKeyDown={(e) => e.key === 'Enter' && handleScan()}
               />
             </div>
           </div>
-          <Button onClick={handleScan}>
-            <Plus className="mr-2 h-4 w-4" /> Add Product
+          <Button onClick={handleScan} disabled={!barcode}>
+            <Plus className="mr-2 h-4 w-4" /> Add Manually
           </Button>
         </DialogContent>
       </Dialog>
